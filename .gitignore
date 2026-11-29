@@ -1,7 +1,9 @@
 node_modules/
 dist/
+dist-android/
 .env
 *.sqlite*
 apk-releases/*.apk
 **/local.properties
+.build-tools/
 

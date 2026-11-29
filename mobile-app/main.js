@@ -4,17 +4,50 @@ import './style.css'
 
 const android = Capacitor.getPlatform() === 'android'
 const tracking = registerPlugin('AttendanceTracking')
-const base = ((android ? import.meta.env.VITE_ANDROID_API_URL : import.meta.env.VITE_API_URL) || '').replace(/\/$/, '')
+const browserApi = import.meta.env.MODE === 'local-web' ? '' : import.meta.env.VITE_API_URL
+const base = ((android ? import.meta.env.VITE_ANDROID_API_URL : browserApi) || '').replace(/\/$/, '')
 document.querySelector('#app').innerHTML = `
-  <main><h1>Teacher attendance</h1>
-  <form id="login"><label>Email<input name="email" type="email" required autocomplete="username"></label>
+  <main>
+  <header class="brand">
+    <div class="brand-id"><span class="brand-mark" aria-hidden="true">AWD</span> AWD Kalakaji Centre</div>
+    <h1>Attendance</h1>
+  </header>
+  <div class="content">
+  <button class="secondary" id="install" type="button" hidden>Install teacher app</button>
+  <form id="login" aria-labelledby="login-title">
+  <h2 id="login-title">Teacher sign in</h2>
+  <label>Email<input name="email" type="email" required autocomplete="username"></label>
   <label>Password<input name="password" type="password" required autocomplete="current-password"></label>
   <button>Sign in</button></form>
-  <section id="shift" hidden><h2 id="state"></h2>
-  <button id="in">Check-In</button><button id="out">Check-Out</button>
-  <button id="retry">Resume tracking</button><button id="logout">Sign out</button></section>
-  <p id="status" role="status"></p></main>`
+  <section id="shift" aria-labelledby="state" hidden>
+  <div class="shift-status"><span id="shift-date"></span><h2 id="state" aria-live="polite"></h2><p id="shift-time" hidden></p></div>
+  <div class="shift-actions">
+  <button id="in">Check in</button><button class="checkout" id="out">Check out</button>
+  <button class="secondary" id="retry">Resume tracking</button>
+  <button class="secondary" id="logout">Sign out</button>
+  </div></section>
+  <p id="status" role="status"></p></div></main>`
 const get = id => document.getElementById(id)
+const shiftDate = new Intl.DateTimeFormat(undefined, { weekday: 'long', day: 'numeric', month: 'long' })
+const shiftTime = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' })
+if (!android) {
+  let installPrompt
+  window.addEventListener('beforeinstallprompt', event => {
+    event.preventDefault()
+    installPrompt = event
+    get('install').hidden = false
+  })
+  get('install').onclick = async () => {
+    const prompt = installPrompt
+    installPrompt = undefined
+    get('install').hidden = true
+    await prompt?.prompt()
+  }
+  window.addEventListener('appinstalled', () => {
+    installPrompt = undefined
+    get('install').hidden = true
+  })
+}
 let token = localStorage.getItem('teacher-token')
 let shift = null
 let watch
@@ -30,8 +63,14 @@ function render() {
   get('login').hidden = Boolean(token)
   get('shift').hidden = !token
   get('state').textContent = !ready ? 'Attendance status unavailable' : shift ? 'Checked in' : 'Checked out'
+  get('shift').classList.toggle('is-active', ready && Boolean(shift))
+  get('shift-date').textContent = shiftDate.format(new Date())
+  get('shift-time').hidden = !ready || !shift
+  if (ready && shift) get('shift-time').textContent = 'Since ' + shiftTime.format(new Date(shift.check_in))
   get('in').disabled = busy || !ready || Boolean(shift)
   get('out').disabled = busy || !ready || !shift
+  get('in').hidden = !ready || Boolean(shift)
+  get('out').hidden = !ready || !shift
   get('retry').hidden = ready && (!shift || active)
   get('retry').disabled = busy
   get('logout').disabled = busy || !ready || Boolean(shift)
@@ -58,11 +97,29 @@ async function api(path, body, credential = token) {
 }
 const options = { enableHighAccuracy: true, timeout: 15000, maximumAge: 0 }
 const coords = fix => ({ latitude: fix.coords.latitude, longitude: fix.coords.longitude })
-async function position() {
+function ensureBrowserLocation() {
+  if (!window.isSecureContext) throw new Error('Open the teacher app over HTTPS to use location on this device.')
+  if (!navigator.geolocation) throw new Error('This browser does not support location access.')
+}
+function locationMessage(error) {
+  if (error.code === 1) return 'Allow location for this app in your browser settings, then try again.'
+  if (error.code === 2 || error.code === 3) return 'Location is unavailable. Turn on device location and try again.'
+  return error.message
+}
+async function ensureLocationPermission() {
   if (android && (await Geolocation.requestPermissions()).location !== 'granted') {
     throw new Error('Enable precise location permission to record attendance.')
   }
-  return coords(await Geolocation.getCurrentPosition(options))
+}
+async function position() {
+  if (!android) ensureBrowserLocation()
+  await ensureLocationPermission()
+  try {
+    return coords(await Geolocation.getCurrentPosition(options))
+  } catch (error) {
+    if (android) throw error
+    throw new Error(locationMessage(error))
+  }
 }
 async function stop() {
   clearInterval(timer)
@@ -89,23 +146,28 @@ async function recover(error) {
   status(error.message)
   render()
 }
-async function start() {
+async function start(locationPermissionGranted = false) {
   if (!shift || active) return
   if (android) {
     const current = await tracking.status()
     if (current.shiftId !== shift.id) {
-      await position()
+      if (!locationPermissionGranted) await ensureLocationPermission()
       await tracking.start({ base, token, shiftId: shift.id })
     }
     status('Android tracking is active. See the tracking notification for updates.')
   } else {
+    ensureBrowserLocation()
     const shiftId = shift.id
     watch = await Geolocation.watchPosition(options, (fix, error) => {
-      if (error) { latest = undefined; status(error.message) }
+      if (error) {
+        latest = undefined
+        status(locationMessage(error))
+        if (error.code === 1) void stop().then(render)
+      }
       if (fix) latest = fix
     })
     timer = setInterval(async () => {
-      if (busy || sending || !latest || shift?.id !== shiftId) return
+      if (document.hidden || busy || sending || !latest || shift?.id !== shiftId) return
       if (Date.now() - latest.timestamp > 60000) {
         status('Waiting for a current GPS fix.')
         return
@@ -118,7 +180,7 @@ async function start() {
         try { await recover(error) } catch (failure) { status(failure.message); render() }
       } finally { sending = false }
     }, 15000)
-    status('Keep this page open to send location updates.')
+    status('Keep the app visible during your shift to send location updates.')
   }
   active = true
 }
@@ -157,7 +219,7 @@ get('login').addEventListener('submit', event => {
 })
 get('in').onclick = () => run(async () => {
   shift = await api('check-in', await position())
-  await start()
+  await start(true)
 })
 get('out').onclick = () => run(async () => {
   const fix = latest && Date.now() - latest.timestamp <= 20000 ? coords(latest) : await position()

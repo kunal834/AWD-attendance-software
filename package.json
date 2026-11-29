@@ -7,7 +7,9 @@
     "mobile-app"
   ],
   "scripts": {
-    "dev": "concurrently -k \"npm run dev -w backend\" \"npm run dev -w admin-web\" \"npm run dev -w mobile-app\"",
+    "admin:reset": "node --env-file=./.env backend/server.js --reset-admin",
+    "dev": "npm run build -w admin-web -- --mode local-web && npm run build -w mobile-app -- --mode local-web --base=/teacher/ && node --env-file=./.env backend/server.js --local-web",
+    "dev:watch": "concurrently -k \"npm run dev -w backend\" \"npm run dev -w admin-web\" \"npm run dev -w mobile-app\"",
     "build": "npm run build --workspaces --if-present"
   },
   "devDependencies": {

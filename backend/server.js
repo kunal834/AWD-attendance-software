@@ -4,12 +4,11 @@ import { createServer } from 'node:http'
 import { randomBytes, scryptSync, timingSafeEqual, createHash } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import { existsSync } from 'node:fs'
-import Database from 'better-sqlite3'
+import { DatabaseSync } from 'node:sqlite'
 import { Server } from 'socket.io'
 
-const db = new Database(process.env.DB_PATH || fileURLToPath(new URL('./attendance.sqlite', import.meta.url)))
-db.pragma('journal_mode = WAL')
-db.pragma('foreign_keys = ON')
+const db = new DatabaseSync(process.env.DB_PATH || fileURLToPath(new URL('./attendance.sqlite', import.meta.url)))
+db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;')
 db.exec(`
   CREATE TABLE IF NOT EXISTS users (
     id INTEGER PRIMARY KEY, name TEXT NOT NULL, email TEXT UNIQUE NOT NULL,
@@ -32,6 +31,29 @@ function passwordHash(password, salt = randomBytes(16).toString('hex')) {
   return salt + ':' + scryptSync(password, salt, 64).toString('hex')
 }
 const adminEmail = emailOf(process.env.ADMIN_EMAIL)
+if (process.argv.includes('--reset-admin')) {
+  const password = process.env.ADMIN_PASSWORD
+  if (!validEmail(adminEmail) || !validPassword(password)) {
+    throw new Error('Set a valid ADMIN_EMAIL and an ADMIN_PASSWORD of 8–128 characters in .env.')
+  }
+  const admins = db.prepare("SELECT id, email FROM users WHERE role = 'admin'").all()
+  const admin = admins.find(user => user.email === adminEmail) || (admins.length === 1 ? admins[0] : undefined)
+  if (!admin) throw new Error('Select an existing admin email in .env. For a new database, run npm run dev first.')
+  const passwordDigest = passwordHash(password)
+  db.exec('BEGIN IMMEDIATE')
+  try {
+    db.prepare('UPDATE users SET email = ?, password = ? WHERE id = ?').run(adminEmail, passwordDigest, admin.id)
+    db.prepare('DELETE FROM sessions WHERE user_id = ?').run(admin.id)
+    db.exec('COMMIT')
+  } catch (error) {
+    db.exec('ROLLBACK')
+    if (error.errcode === 2067) throw new Error('That email is already assigned to another account.')
+    throw error
+  }
+  db.close()
+  console.log('Admin credentials updated. Sign in with the values from .env.')
+  process.exit(0)
+}
 if (!db.prepare("SELECT 1 FROM users WHERE role = 'admin'").get()) {
   if (!validEmail(adminEmail) || !validPassword(process.env.ADMIN_PASSWORD)) {
     throw new Error('Set ADMIN_EMAIL and ADMIN_PASSWORD in .env before starting.')
@@ -160,6 +182,11 @@ app.get('/api/apk/status', auth('admin'), (req, res) => res.json({ available: ex
 app.get('/api/apk', auth('admin'), (req, res, next) => {
   res.download(apk, 'attendance.apk', error => { if (error) next(error) })
 })
+const localWeb = process.argv.includes('--local-web')
+if (localWeb) {
+  app.use('/teacher', express.static(fileURLToPath(new URL('../mobile-app/dist/local-web/', import.meta.url))))
+  app.use(express.static(fileURLToPath(new URL('../admin-web/dist/local-web/', import.meta.url))))
+}
 app.use((error, req, res, next) => {
   if (res.headersSent) return next(error)
   if (error.status === 404) return fail(res, 404, 'APK unavailable.')
@@ -167,6 +194,22 @@ app.use((error, req, res, next) => {
   console.error(error)
   fail(res, 500, 'Server error.')
 })
-server.listen(Number(process.env.PORT || 3000), process.env.HOST || '0.0.0.0',
-  () => console.log('Attendance API listening on port', server.address().port))
+const port = Number(process.env.PORT || 3000)
+const host = process.env.HOST || '0.0.0.0'
+if (localWeb && port !== 0) {
+  server.on('error', error => {
+    if (error.code !== 'EADDRINUSE' || error.port !== port) throw error
+    console.log(`Port ${port} is busy. Using an available port.`)
+    server.listen(0, host)
+  })
+}
+server.on('listening', () => {
+  const actualPort = server.address().port
+  console.log('Attendance API listening on port', actualPort)
+  if (localWeb) {
+    console.log(`Admin    http://localhost:${actualPort}/`)
+    console.log(`Teacher  http://localhost:${actualPort}/teacher/`)
+  }
+})
+server.listen(port, host)
 
